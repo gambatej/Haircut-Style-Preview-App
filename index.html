@@ -1,0 +1,1217 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+
+// Firebase Imports (assumed to be available in the environment)
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, doc, setDoc, onSnapshot, setLogLevel } from 'firebase/firestore';
+
+// Icon Imports (using lucide-react, assumed to be available)
+import {
+  User, Briefcase, GraduationCap, Award, Languages, Users,
+  Mail, Phone, MapPin, Globe, Plus, Trash2, ArrowUp, ArrowDown,
+  FileText, Palette, Send, Download, Loader2, Sparkles, Image as ImageIcon, X
+} from 'lucide-react';
+
+// --- Icon Helper ---
+// Renders the correct icon component based on a string name.
+// This prevents storing non-serializable React components in Firestore.
+const IconComponent = ({ name, size = 18 }) => {
+  switch (name) {
+    case 'User': return <User size={size} />;
+    case 'Briefcase': return <Briefcase size={size} />;
+    case 'GraduationCap': return <GraduationCap size={size} />;
+    case 'Sparkles': return <Sparkles size={size} />;
+    case 'Award': return <Award size={size} />;
+    case 'Languages': return <Languages size={size} />;
+    case 'Users': return <Users size={size} />;
+    case 'FileText': return <FileText size={size} />;
+    case 'Plus': return <Plus size={size} />;
+    default: return <FileText size={size} />;
+  }
+};
+
+// --- Helper Functions for Firebase & Scripts ---
+
+// This function dynamically loads external scripts (jsPDF, html2canvas)
+const loadScript = (src, id) => {
+  return new Promise((resolve, reject) => {
+    if (document.getElementById(id)) {
+      resolve();
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = src;
+    script.id = id;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error(`Failed to load script: ${src}`));
+    document.body.appendChild(script);
+  });
+};
+
+// Debounce function to limit Firestore writes
+function debounce(func, wait) {
+  let timeout;
+  return function executedFunction(...args) {
+    const later = () => {
+      clearTimeout(timeout);
+      func(...args);
+    };
+    clearTimeout(timeout);
+    timeout = setTimeout(later, wait);
+  };
+}
+
+// --- Default Data Structure ---
+
+const initialSectionOrder = [
+  { id: 'summary', title: 'Professional Summary', iconName: 'User' },
+  { id: 'experience', title: 'Work Experience', iconName: 'Briefcase' },
+  { id: 'education', title: 'Education', iconName: 'GraduationCap' },
+  { id: 'skills', title: 'Skills', iconName: 'Sparkles' },
+  { id: 'certifications', title: 'Certifications', iconName: 'Award' },
+  { id: 'languages', title: 'Languages', iconName: 'Languages' },
+  { id: 'references', title: 'References', iconName: 'Users' },
+];
+
+const initialData = {
+  profile: {
+    name: 'Your Name',
+    title: 'Your Professional Title',
+    photo: '', // Will be a base64 string
+    summary: 'A brief professional summary. You can use the AI-Rewrite button to improve this!',
+  },
+  contact: {
+    phone: '123-456-7890',
+    email: 'your.email@example.com',
+    address: 'City, State',
+    website: 'your-portfolio.com',
+  },
+  experience: [
+    {
+      id: crypto.randomUUID(),
+      company: 'Awesome Inc.',
+      year: '2020 - Present',
+      position: 'Senior Developer',
+      description: '- Led development of a key project.\n- Mentored junior developers.\n- Improved system performance by 30%.',
+    },
+  ],
+  education: [
+    {
+      id: crypto.randomUUID(),
+      school: 'University of Example',
+      course: 'B.Sc. in Computer Science',
+      year: '2016 - 2020',
+      details: 'Graduated with honors.',
+    },
+  ],
+  skills: [
+    { id: crypto.randomUUID(), name: 'React', rating: 5 },
+    { id: crypto.randomUUID(), name: 'Node.js', rating: 4 },
+    { id: crypto.randomUUID(), name: 'Project Management', rating: 4 },
+  ],
+  certifications: [
+    {
+      id: crypto.randomUUID(),
+      name: 'Certified Scrum Master',
+      issuer: 'Scrum Alliance',
+      year: '2021',
+    },
+  ],
+  languages: [
+    { id: crypto.randomUUID(), name: 'English', level: 'Native' },
+    { id: crypto.randomUUID(), name: 'Spanish', level: 'Conversational' },
+  ],
+  references: {
+    text: 'References available upon request.',
+  },
+  custom: [
+    {
+      id: crypto.randomUUID(),
+      title: 'Volunteer Work',
+      description: '- Volunteered at local animal shelter.\n- Organized community code drive.',
+    },
+  ],
+};
+
+// --- Main App Component ---
+
+export default function App() {
+  const [data, setData] = useState(initialData);
+  const [sections, setSections] = useState(initialSectionOrder);
+  const [step, setStep] = useState('details'); // 'details', 'template', 'export'
+  const [templateId, setTemplateId] = useState('modern'); // 'modern', 'minimalist', 'business', 'creative', 'dark'
+  const [loading, setLoading] = useState({ auth: true, pdf: false, ai: false });
+  const [error, setError] = useState('');
+  const [showEmailModal, setShowEmailModal] = useState(false);
+  const [customSectionTitle, setCustomSectionTitle] = useState('');
+
+  // Firebase state
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+
+  const resumePreviewRef = useRef(null);
+
+  // --- Firebase & Script Initialization ---
+
+  useEffect(() => {
+    // Load PDF generation libraries
+    Promise.all([
+      loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', 'jspdf-script'),
+      loadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js', 'html2canvas-script'),
+    ]).catch(err => {
+      console.error(err);
+      setError('Could not load exporting tools. Please refresh.');
+    });
+
+    // Initialize Firebase
+    try {
+      const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+      if (!firebaseConfig.apiKey) {
+        throw new Error("Firebase config is missing.");
+      }
+      
+      const app = initializeApp(firebaseConfig);
+      const authInstance = getAuth(app);
+      const dbInstance = getFirestore(app);
+      setLogLevel('debug'); // Optional: for more detailed logs
+
+      setDb(dbInstance);
+      setAuth(authInstance);
+
+      setLoading(prev => ({ ...prev, auth: true }));
+
+      const unsubAuth = onAuthStateChanged(authInstance, async (user) => {
+        if (user) {
+          setUserId(user.uid);
+          setLoading(prev => ({ ...prev, auth: false }));
+        } else {
+          try {
+            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+              await signInWithCustomToken(authInstance, __initial_auth_token);
+            } else {
+              await signInAnonymously(authInstance);
+            }
+          } catch (authError) {
+            console.error("Firebase auth error:", authError);
+            setError("Could not authenticate. Please refresh.");
+            setLoading(prev => ({ ...prev, auth: false }));
+          }
+        }
+      });
+
+      return () => unsubAuth();
+    } catch (e) {
+      console.error("Firebase initialization failed:", e);
+      setError("App connection failed. Please check setup.");
+      setLoading(prev => ({ ...prev, auth: false }));
+    }
+  }, []);
+
+  // --- Data Loading (from Firestore) ---
+
+  useEffect(() => {
+    if (!db || !userId) return;
+
+    setLoading(prev => ({...prev, auth: true}));
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const docPath = `/artifacts/${appId}/users/${userId}/resumeBuilder/data`;
+    const docRef = doc(db, docPath);
+
+    const unsubSnapshot = onSnapshot(docRef, (doc) => {
+      if (doc.exists()) {
+        const firestoreData = doc.data();
+        // Merge deeply to avoid overwriting defaults if fields are missing
+        setData(prevData => ({
+          ...prevData,
+          ...firestoreData,
+          profile: { ...prevData.profile, ...firestoreData.profile },
+          contact: { ...prevData.contact, ...firestoreData.contact },
+          references: { ...prevData.references, ...firestoreData.references },
+          // Ensure arrays are properly loaded
+          experience: firestoreData.experience || prevData.experience,
+          education: firestoreData.education || prevData.education,
+          skills: firestoreData.skills || prevData.skills,
+          certifications: firestoreData.certifications || prevData.certifications,
+          languages: firestoreData.languages || prevData.languages,
+          custom: firestoreData.custom || prevData.custom,
+        }));
+        setSections(firestoreData.sections || initialSectionOrder);
+      } else {
+        // No data, use initial data
+        setData(initialData);
+        setSections(initialSectionOrder);
+      }
+      setLoading(prev => ({...prev, auth: false}));
+    }, (err) => {
+      console.error("Firestore snapshot error:", err);
+      setError("Could not load resume data.");
+      setLoading(prev => ({...prev, auth: false}));
+    });
+
+    return () => unsubSnapshot();
+  }, [db, userId]);
+
+  // --- Data Saving (to Firestore) ---
+
+  const saveToFirestore = useCallback((currentData, currentSections) => {
+    if (!db || !userId || loading.auth) return;
+
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const docPath = `/artifacts/${appId}/users/${userId}/resumeBuilder/data`;
+    const docRef = doc(db, docPath);
+
+    // FIX: Sanitize the data using JSON serialization/deserialization 
+    // to strip out any non-serializable properties (like Symbols or functions) 
+    // that might cause Firestore's internal assertion error.
+    try {
+      const sanitizedData = JSON.parse(JSON.stringify({ 
+        ...currentData, 
+        sections: currentSections 
+      }));
+
+      setDoc(docRef, sanitizedData, { merge: true })
+        .catch(err => {
+          console.error("Error saving data:", err);
+          setError("Auto-save failed.");
+        });
+    } catch (e) {
+        console.error("Data sanitization failed:", e);
+        // Set a different error for the user to indicate the issue is with the data structure
+        setError("Error: Cannot save non-serializable data. Check console for details.");
+    }
+  }, [db, userId, loading.auth]);
+
+  // Debounced auto-save
+  const debouncedSave = useCallback(debounce(saveToFirestore, 1500), [saveToFirestore]);
+
+  useEffect(() => {
+    if (!loading.auth) {
+      debouncedSave(data, sections);
+    }
+  }, [data, sections, loading.auth, debouncedSave]);
+
+  // --- Event Handlers ---
+
+  // Generic handler for nested state
+  const handleDataChange = (section, field, value) => {
+    setData(prev => ({
+      ...prev,
+      [section]: {
+        ...prev[section],
+        [field]: value,
+      },
+    }));
+  };
+
+  // Handler for array items (experience, education, etc.)
+  const handleArrayChange = (section, index, field, value) => {
+    setData(prev => {
+      const newArray = [...prev[section]];
+      newArray[index] = { ...newArray[index], [field]: value };
+      return { ...prev, [section]: newArray };
+    });
+  };
+
+  const handleAddItem = (section) => {
+    let newItem;
+    switch (section) {
+      case 'experience':
+        newItem = { id: crypto.randomUUID(), company: '', year: '', position: '', description: '' };
+        break;
+      case 'education':
+        newItem = { id: crypto.randomUUID(), school: '', course: '', year: '', details: '' };
+        break;
+      case 'skills':
+        newItem = { id: crypto.randomUUID(), name: '', rating: 3 };
+        break;
+      case 'certifications':
+        newItem = { id: crypto.randomUUID(), name: '', issuer: '', year: '' };
+        break;
+      case 'languages':
+        newItem = { id: crypto.randomUUID(), name: '', level: 'Native' };
+        break;
+      default:
+        return;
+    }
+    setData(prev => ({
+      ...prev,
+      [section]: [...prev[section], newItem],
+    }));
+  };
+
+  const handleRemoveItem = (section, index) => {
+    setData(prev => ({
+      ...prev,
+      [section]: prev[section].filter((_, i) => i !== index),
+    }));
+  };
+
+  // Custom section handler
+  const handleAddCustomSection = () => {
+    if (!customSectionTitle.trim()) return;
+    const newSection = {
+      id: `custom_${crypto.randomUUID()}`,
+      title: customSectionTitle.trim(),
+      iconName: 'FileText', // Use iconName for Firestore compatibility
+    };
+    setSections(prev => [...prev, newSection]);
+    setData(prev => ({
+      ...prev,
+      custom: [
+        ...prev.custom,
+        { id: newSection.id, title: newSection.title, description: '' },
+      ],
+    }));
+    setCustomSectionTitle('');
+  };
+
+  const handleRemoveCustomSection = (sectionId, index) => {
+    setSections(prev => prev.filter(s => s.id !== sectionId));
+    setData(prev => ({
+      ...prev,
+      custom: prev.custom.filter(c => c.id !== sectionId),
+    }));
+  };
+  
+  const handleCustomDataChange = (id, field, value) => {
+     setData(prev => ({
+      ...prev,
+      custom: prev.custom.map(c => c.id === id ? { ...c, [field]: value } : c)
+    }));
+  };
+
+  // Section ordering
+  const handleMoveSection = (index, direction) => {
+    const newSections = [...sections];
+    const newIndex = index + direction;
+    if (newIndex < 0 || newIndex >= newSections.length) return;
+    [newSections[index], newSections[newIndex]] = [newSections[newIndex], newSections[index]]; // Swap
+    setSections(newSections);
+  };
+
+  // Photo upload
+  const handlePhotoUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (loadEvent) => {
+        handleDataChange('profile', 'photo', loadEvent.target.result);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  // --- AI Rewrite Handler ---
+  const handleRewriteSummary = async () => {
+    if (!data.profile.summary) {
+      setError("Please write a summary first to rewrite.");
+      return;
+    }
+    setLoading(prev => ({ ...prev, ai: true }));
+    setError('');
+
+    const systemPrompt = "You are an expert professional resume writer. Rewrite the following professional summary to be more concise, impactful, and ATS-friendly. Return only the rewritten text, with no preamble or extra formatting. Use professional, clear language.";
+    const userQuery = data.profile.summary;
+    const apiKey = ""; // API key is handled by the environment
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+    const payload = {
+      contents: [{ parts: [{ text: userQuery }] }],
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      },
+    };
+
+    try {
+      const response = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) {
+        throw new Error(`API Error: ${response.statusText}`);
+      }
+
+      const result = await response.json();
+      const newSummary = result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+      if (newSummary) {
+        handleDataChange('profile', 'summary', newSummary);
+      } else {
+        throw new Error("Invalid response from AI.");
+      }
+    } catch (err) {
+      console.error("AI rewrite error:", err);
+      setError("Failed to rewrite summary. Please try again.");
+    } finally {
+      setLoading(prev => ({ ...prev, ai: false }));
+    }
+  };
+
+  // --- PDF Export Handler ---
+  const handleGeneratePdf = async () => {
+    // Check if libraries are loaded
+    if (typeof jspdf === 'undefined' || typeof html2canvas === 'undefined') {
+      setError("PDF generation tools are still loading. Please wait a moment and try again.");
+      return;
+    }
+
+    setLoading(prev => ({ ...prev, pdf: true }));
+    setError('');
+
+    const input = resumePreviewRef.current;
+    if (!input) return;
+
+    // Temporarily apply print styles for better PDF output
+    document.body.classList.add('printing');
+
+    try {
+      const canvas = await html2canvas(input, {
+        scale: 3, // Higher scale for better resolution
+        useCORS: true,
+        logging: false,
+      });
+
+      const imgData = canvas.toDataURL('image/png');
+      
+      // Use jspdf.jsPDF
+      const { jsPDF } = jspdf;
+      const pdf = new jsPDF('p', 'mm', 'a4'); // A4: 210mm x 297mm
+
+      const pdfWidth = pdf.internal.pageSize.getWidth();
+      const pdfHeight = pdf.internal.pageSize.getHeight();
+      
+      const imgProps = pdf.getImageProperties(imgData);
+      const imgWidth = imgProps.width;
+      const imgHeight = imgProps.height;
+
+      // Calculate ratio to fit width
+      const ratio = pdfWidth / imgWidth;
+      const scaledHeight = imgHeight * ratio;
+
+      let heightLeft = scaledHeight;
+      let position = 0;
+
+      // Add first page
+      pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, scaledHeight);
+      heightLeft -= pdfHeight;
+
+      // Add subsequent pages if content overflows
+      while (heightLeft > 0) {
+        pdf.addPage();
+        position = -heightLeft; // The y-offset of the *image*
+        pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, scaledHeight);
+        heightLeft -= pdfHeight;
+      }
+
+      pdf.save('resume.pdf');
+
+    } catch (err) {
+      console.error("PDF generation error:", err);
+      setError("Failed to generate PDF. Please try again.");
+    } finally {
+      setLoading(prev => ({ ...prev, pdf: false }));
+      document.body.classList.remove('printing');
+    }
+  };
+
+  // --- Render ---
+
+  if (loading.auth && !userId) {
+    return (
+      <div className="flex items-center justify-center h-screen bg-gray-100">
+        <Loader2 size={48} className="animate-spin text-blue-600" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col lg:flex-row h-screen bg-gray-100 font-inter text-gray-800">
+      {/* --- 1. Editor Panel --- */}
+      <div className="w-full lg:w-[60%] xl:w-[50%] h-full overflow-y-auto bg-white shadow-lg p-6 lg:p-10 space-y-8">
+        <header className="pb-6 border-b border-gray-200">
+          <h1 className="text-3xl font-bold text-gray-900">AI Resume Builder</h1>
+          <p className="text-md text-gray-600 mt-2">Create your professional resume in minutes. Your progress is saved automatically.</p>
+          {error && <div className="mt-4 p-3 bg-red-100 text-red-700 rounded-md">{error}</div>}
+        </header>
+
+        {/* Wizard Steps */}
+        <nav className="flex border border-gray-200 rounded-lg overflow-hidden">
+          <WizardStep num={1} title="Enter Details" active={step === 'details'} onClick={() => setStep('details')} />
+          <WizardStep num={2} title="Choose Template" active={step === 'template'} onClick={() => setStep('template')} />
+          <WizardStep num={3} title="Export / Send" active={step === 'export'} onClick={() => setStep('export')} />
+        </nav>
+
+        {/* --- Step 1: Details Form --- */}
+        <div className={step === 'details' ? 'block' : 'hidden'}>
+          <div className="space-y-6">
+            {/* Profile & Contact */}
+            <FormSection title="Profile & Contact" icon={<User />}>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <Input label="Full Name" value={data.profile.name} onChange={e => handleDataChange('profile', 'name', e.target.value)} />
+                <Input label="Job Title" value={data.profile.title} onChange={e => handleDataChange('profile', 'title', e.target.value)} />
+              </div>
+              <div className="flex flex-col md:flex-row gap-4 items-start">
+                <div className="w-full">
+                  <label className="form-label">Profile Photo</label>
+                  <div className="flex items-center gap-4">
+                    {data.profile.photo ? (
+                      <img src={data.profile.photo} alt="Profile" className="w-16 h-16 rounded-full object-cover" />
+                    ) : (
+                      <div className="w-16 h-16 rounded-full bg-gray-200 flex items-center justify-center text-gray-400">
+                        <ImageIcon size={24} />
+                      </div>
+                    )}
+                    <div className="flex-1">
+                      <input type="file" accept="image/*" onChange={handlePhotoUpload} className="text-sm file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100" />
+                       {data.profile.photo && <button onClick={() => handleDataChange('profile', 'photo', '')} className="text-xs text-red-600 hover:underline mt-1">Remove</button>}
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div className="relative">
+                <Textarea label="Professional Summary" value={data.profile.summary} onChange={e => handleDataChange('profile', 'summary', e.target.value)} rows={5} />
+                <button
+                  onClick={handleRewriteSummary}
+                  disabled={loading.ai}
+                  className="absolute top-0 right-0 mt-2 mr-2 flex items-center gap-1.5 px-3 py-1.5 bg-blue-100 text-blue-700 rounded-full text-xs font-semibold hover:bg-blue-200 disabled:opacity-50"
+                >
+                  {loading.ai ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                  AI Rewrite
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <Input label="Email" type="email" value={data.contact.email} onChange={e => handleDataChange('contact', 'email', e.target.value)} icon={<Mail size={16} />} />
+                <Input label="Phone" type="tel" value={data.contact.phone} onChange={e => handleDataChange('contact', 'phone', e.target.value)} icon={<Phone size={16} />} />
+                <Input label="Address" value={data.contact.address} onChange={e => handleDataChange('contact', 'address', e.target.value)} icon={<MapPin size={16} />} />
+                <Input label="Website/Portfolio" value={data.contact.website} onChange={e => handleDataChange('contact', 'website', e.target.value)} icon={<Globe size={16} />} />
+              </div>
+            </FormSection>
+
+            {/* Dynamic Sections */}
+            {sections.map((section, index) => (
+              <FormSection
+                key={section.id}
+                title={section.title}
+                icon={<IconComponent name={section.iconName} />}
+                onMoveUp={() => handleMoveSection(index, -1)}
+                onMoveDown={() => handleMoveSection(index, sections.length - 1)}
+                showUp={index > 0}
+                showDown={index < sections.length - 1}
+              >
+                {section.id === 'experience' && (
+                  <ArraySection
+                    items={data.experience}
+                    section="experience"
+                    onChange={handleArrayChange}
+                    onAdd={() => handleAddItem('experience')}
+                    onRemove={i => handleRemoveItem('experience', i)}
+                    renderItem={(item, i, onChange) => (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <Input label="Position" value={item.position} onChange={e => onChange(i, 'position', e.target.value)} />
+                        <Input label="Company" value={item.company} onChange={e => onChange(i, 'company', e.target.value)} />
+                        <Input label="Year (e.g., 2020 - Present)" value={item.year} onChange={e => onChange(i, 'year', e.target.value)} />
+                        <Textarea label="Description (use new lines for bullets)" value={item.description} onChange={e => onChange(i, 'description', e.target.value)} rows={4} className="md:col-span-2" />
+                      </div>
+                    )}
+                  />
+                )}
+                {section.id === 'education' && (
+                  <ArraySection
+                    items={data.education}
+                    section="education"
+                    onChange={handleArrayChange}
+                    onAdd={() => handleAddItem('education')}
+                    onRemove={i => handleRemoveItem('education', i)}
+                    renderItem={(item, i, onChange) => (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <Input label="School / University" value={item.school} onChange={e => onChange(i, 'school', e.target.value)} />
+                        <Input label="Course / Degree" value={item.course} onChange={e => onChange(i, 'course', e.target.value)} />
+                        <Input label="Year (e.g., 2016 - 2020)" value={item.year} onChange={e => onChange(i, 'year', e.target.value)} />
+                        <Input label="Details (e.g., GPA, Honors)" value={item.details} onChange={e => onChange(i, 'details', e.target.value)} />
+                      </div>
+                    )}
+                  />
+                )}
+                {section.id === 'skills' && (
+                   <ArraySection
+                    items={data.skills}
+                    section="skills"
+                    onChange={handleArrayChange}
+                    onAdd={() => handleAddItem('skills')}
+                    onRemove={i => handleRemoveItem('skills', i)}
+                    renderItem={(item, i, onChange) => (
+                      <div className="flex items-center gap-4">
+                        <Input label="Skill Name" value={item.name} onChange={e => onChange(i, 'name', e.target.value)} className="flex-1" />
+                        <SkillRating value={item.rating} onChange={val => onChange(i, 'rating', val)} />
+                      </div>
+                    )}
+                  />
+                )}
+                {section.id === 'certifications' && (
+                  <ArraySection
+                    items={data.certifications}
+                    section="certifications"
+                    onChange={handleArrayChange}
+                    onAdd={() => handleAddItem('certifications')}
+                    onRemove={i => handleRemoveItem('certifications', i)}
+                    renderItem={(item, i, onChange) => (
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <Input label="Certificate Name" value={item.name} onChange={e => onChange(i, 'name', e.target.value)} className="md:col-span-2" />
+                        <Input label="Year" value={item.year} onChange={e => onChange(i, 'year', e.target.value)} />
+                        <Input label="Issuing Organization" value={item.issuer} onChange={e => onChange(i, 'issuer', e.target.value)} className="md:col-span-3" />
+                      </div>
+                    )}
+                  />
+                )}
+                {section.id === 'languages' && (
+                  <ArraySection
+                    items={data.languages}
+                    section="languages"
+                    onChange={handleArrayChange}
+                    onAdd={() => handleAddItem('languages')}
+                    onRemove={i => handleRemoveItem('languages', i)}
+                    renderItem={(item, i, onChange) => (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <Input label="Language" value={item.name} onChange={e => onChange(i, 'name', e.target.value)} />
+                        <Input label="Level (e.g., Native, Fluent)" value={item.level} onChange={e => onChange(i, 'level', e.target.value)} />
+                      </div>
+                    )}
+                  />
+                )}
+                {section.id === 'references' && (
+                  <Textarea label="Reference Policy" value={data.references.text} onChange={e => handleDataChange('references', 'text', e.target.value)} rows={2} />
+                )}
+                {section.id.startsWith('custom_') && (
+                  <div>
+                    <Textarea 
+                      label="Description"
+                      value={data.custom.find(c => c.id === section.id)?.description || ''}
+                      onChange={e => handleCustomDataChange(section.id, 'description', e.target.value)}
+                      rows={4}
+                    />
+                    <button
+                      onClick={() => handleRemoveCustomSection(section.id)}
+                      className="mt-2 flex items-center gap-2 text-sm text-red-600 hover:text-red-800"
+                    >
+                      <Trash2 size={14} /> Remove this custom section
+                    </button>
+                  </div>
+                )}
+              </FormSection>
+            ))}
+            {/* Add Custom Section */}
+             <FormSection title="Add Custom Section" icon={<IconComponent name="Plus" />}>
+               <div className="flex items-end gap-2">
+                 <Input 
+                   label="New Section Title" 
+                   value={customSectionTitle}
+                   onChange={e => setCustomSectionTitle(e.target.value)}
+                   placeholder="e.g., Volunteer Work, Projects"
+                 />
+                 <ActionButton onClick={handleAddCustomSection} disabled={!customSectionTitle.trim()}>
+                   <Plus size={16} /> Add
+                 </ActionButton>
+               </div>
+            </FormSection>
+          </div>
+        </div>
+
+        {/* --- Step 2: Template Selector --- */}
+        <div className={step === 'template' ? 'block' : 'hidden'}>
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-6">
+            <TemplatePreview
+              id="modern"
+              title="Modern"
+              imgSrc="https://placehold.co/300x400/3B82F6/FFFFFF?text=Modern"
+              active={templateId === 'modern'}
+              onClick={setTemplateId}
+            />
+            <TemplatePreview
+              id="minimalist"
+              title="Minimalist"
+              imgSrc="https://placehold.co/300x400/10B981/FFFFFF?text=Minimalist"
+              active={templateId === 'minimalist'}
+              onClick={setTemplateId}
+            />
+            <TemplatePreview
+              id="business"
+              title="Business"
+              imgSrc="https://placehold.co/300x400/6366F1/FFFFFF?text=Business"
+              active={templateId === 'business'}
+              onClick={setTemplateId}
+            />
+            <TemplatePreview
+              id="creative"
+              title="Creative"
+              imgSrc="https://placehold.co/300x400/EC4899/FFFFFF?text=Creative"
+              active={templateId === 'creative'}
+              onClick={setTemplateId}
+            />
+            <TemplatePreview
+              id="dark"
+              title="Dark Mode"
+              imgSrc="https://placehold.co/300x400/1F2937/FFFFFF?text=Dark+Mode"
+              active={templateId === 'dark'}
+              onClick={setTemplateId}
+            />
+          </div>
+        </div>
+
+        {/* --- Step 3: Export Options --- */}
+        <div className={step === 'export' ? 'block' : 'hidden'}>
+          <FormSection title="Download & Share">
+            <p className="text-gray-600 mb-6">Your resume is ready! Download it as a high-resolution PDF or send it via email.</p>
+            <div className="flex flex-col sm:flex-row gap-4">
+              <ActionButton
+                onClick={handleGeneratePdf}
+                disabled={loading.pdf}
+                className="bg-blue-600 text-white hover:bg-blue-700"
+              >
+                {loading.pdf ? <Loader2 size={18} className="animate-spin" /> : <Download size={18} />}
+                {loading.pdf ? 'Generating...' : 'Download PDF'}
+              </ActionButton>
+              <ActionButton
+                onClick={() => setShowEmailModal(true)}
+                className="bg-gray-600 text-white hover:bg-gray-700"
+              >
+                <Send size={18} />
+                Send via Email
+              </ActionButton>
+            </div>
+          </FormSection>
+        </div>
+      </div>
+
+      {/* --- 2. Resume Preview Panel --- */}
+      <div className="w-full lg:w-[40%] xl:w-[50%] h-full bg-gray-200 overflow-y-auto p-6 lg:p-10 print:p-0">
+        <style>{getTemplateStyles()}</style>
+        <div id="resume-a4-wrapper" ref={resumePreviewRef}>
+          {/* A4-sized container for PDF export */}
+          <div className={`resume-preview ${templateId} bg-white shadow-xl min-h-[297mm] w-[210mm] mx-auto p-8`}>
+            {/* Render Header */}
+            <ResumeHeader profile={data.profile} contact={data.contact} />
+            {/* Render Dynamic Sections */}
+            <div className="resume-body">
+              {sections.map(section => (
+                <ResumeSection key={section.id} title={section.title}>
+                  {section.id === 'summary' && <p className="text-sm">{data.profile.summary}</p>}
+                  
+                  {section.id === 'experience' && data.experience.map(item => <ExperienceItem key={item.id} {...item} />)}
+                  
+                  {section.id === 'education' && data.education.map(item => <EducationItem key={item.id} {...item} />)}
+                  
+                  {section.id === 'skills' && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-2">
+                      {data.skills.map(skill => (
+                        <div key={skill.id} className="skill-item">
+                          <span className="font-medium text-sm">{skill.name}</span>
+                          {templateId !== 'minimalist' && (
+                            <div className="flex gap-1 mt-1">
+                              {[...Array(5)].map((_, i) => (
+                                <div key={i} className={`w-3 h-3 rounded-full ${i < skill.rating ? 'bg-skill-rating' : 'bg-gray-300'}`} />
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {section.id === 'certifications' && data.certifications.map(item => <CertificationItem key={item.id} {...item} />)}
+
+                  {section.id === 'languages' && data.languages.map(item => (
+                    <div key={item.id} className="text-sm mb-1">
+                      <span className="font-medium">{item.name}:</span> {item.level}
+                    </div>
+                  ))}
+
+                  {section.id === 'references' && <p className="text-sm">{data.references.text}</p>}
+
+                  {section.id.startsWith('custom_') && (
+                    <BulletList text={data.custom.find(c => c.id === section.id)?.description || ''} />
+                  )}
+
+                </ResumeSection>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* --- Modals --- */}
+      {showEmailModal && <EmailModal onClose={() => setShowEmailModal(false)} />}
+      
+      {/* Global Loader for Auth */}
+      {loading.auth && (
+         <div className="fixed inset-0 bg-gray-900 bg-opacity-50 z-40 flex items-center justify-center">
+            <div className="bg-white p-4 rounded-lg shadow-xl flex items-center gap-4">
+              <Loader2 size={24} className="animate-spin text-blue-600" />
+              <span className="text-gray-700">Syncing with cloud...</span>
+            </div>
+         </div>
+      )}
+    </div>
+  );
+}
+
+// --- Sub-Components (Forms) ---
+
+const WizardStep = ({ num, title, active, onClick }) => (
+  <button
+    onClick={onClick}
+    className={`flex-1 p-4 text-center text-sm font-medium border-r border-gray-200 last:border-r-0 transition-colors ${
+      active ? 'bg-blue-600 text-white' : 'bg-white text-gray-700 hover:bg-gray-50'
+    }`}
+  >
+    <span className={`w-6 h-6 rounded-full inline-flex items-center justify-center mr-2 ${active ? 'bg-blue-700' : 'bg-gray-200 text-gray-600'}`}>
+      {num}
+    </span>
+    {title}
+  </button>
+);
+
+const FormSection = ({ title, icon, children, onMoveUp, onMoveDown, showUp, showDown }) => (
+  <section className="p-6 border border-gray-200 rounded-lg shadow-sm">
+    <div className="flex justify-between items-center mb-4">
+      <h2 className="text-xl font-semibold text-gray-800 flex items-center gap-2">
+        {icon} {title}
+      </h2>
+      {(onMoveUp || onMoveDown) && (
+        <div className="flex gap-1">
+          {showUp && <MoveButton onClick={onMoveUp} icon={<ArrowUp size={14} />} />}
+          {showDown && <MoveButton onClick={onMoveDown} icon={<ArrowDown size={14} />} />}
+        </div>
+      )}
+    </div>
+    <div className="space-y-4">
+      {children}
+    </div>
+  </section>
+);
+
+const Input = ({ label, icon, className, ...props }) => (
+  <div className={`w-full ${className}`}>
+    <label className="form-label">{label}</label>
+    <div className="relative">
+      {icon && <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">{icon}</span>}
+      <input
+        {...props}
+        className={`form-input ${icon ? 'pl-9' : ''}`}
+      />
+    </div>
+  </div>
+);
+
+const Textarea = ({ label, className, ...props }) => (
+  <div className={`w-full ${className}`}>
+    <label className="form-label">{label}</label>
+    <textarea
+      {...props}
+      className="form-input"
+    />
+  </div>
+);
+
+const ArraySection = ({ items, section, onChange, onAdd, onRemove, renderItem }) => (
+  <div className="space-y-6">
+    {items.map((item, index) => (
+      <div key={item.id} className="p-4 border border-gray-200 rounded-lg relative">
+        {renderItem(item, index, onChange)}
+        <button
+          onClick={() => onRemove(index)}
+          className="absolute -top-2 -right-2 p-1.5 bg-red-100 text-red-600 rounded-full hover:bg-red-200"
+        >
+          <Trash2 size={14} />
+        </button>
+      </div>
+    ))}
+    <ActionButton onClick={onAdd}>
+      <Plus size={16} /> Add {section.charAt(0).toUpperCase() + section.slice(1, -1)}
+    </ActionButton>
+  </div>
+);
+
+const ActionButton = ({ children, className, ...props }) => (
+  <button
+    {...props}
+    className={`flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
+  >
+    {children}
+  </button>
+);
+
+const MoveButton = ({ icon, ...props }) => (
+  <button
+    {...props}
+    className="p-1.5 bg-gray-100 text-gray-600 rounded-md hover:bg-gray-200"
+  >
+    {icon}
+  </button>
+);
+
+const SkillRating = ({ value, onChange }) => (
+  <div className="pt-6">
+    <div className="flex items-center gap-1.5">
+      {[...Array(5)].map((_, i) => (
+        <button
+          key={i}
+          type="button"
+          onClick={() => onChange(i + 1)}
+          className={`w-6 h-6 rounded-full border-2 transition-colors ${
+            i < value ? 'bg-blue-500 border-blue-500' : 'bg-white border-gray-300 hover:border-blue-400'
+          }`}
+        />
+      ))}
+    </div>
+  </div>
+);
+
+const TemplatePreview = ({ id, title, imgSrc, active, onClick }) => (
+  <button
+    onClick={() => onClick(id)}
+    className={`border-4 rounded-lg overflow-hidden transition-all ${
+      active ? 'border-blue-600 shadow-xl' : 'border-transparent hover:border-gray-300'
+    }`}
+  >
+    <img src={imgSrc} alt={title} className="w-full h-auto object-cover" />
+    <div className={`p-2 text-center text-sm font-medium ${active ? 'bg-blue-600 text-white' : 'bg-gray-100'}`}>
+      {title}
+    </div>
+  </button>
+);
+
+const EmailModal = ({ onClose }) => (
+  <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
+    <div className="bg-white p-6 rounded-lg shadow-xl w-full max-w-md m-4">
+      <div className="flex justify-between items-center mb-4">
+        <h3 className="text-xl font-semibold">Send via Email</h3>
+        <button onClick={onClose} className="text-gray-400 hover:text-gray-700"><X size={24} /></button>
+      </div>
+      <p className="text-gray-600 mb-4">
+        This feature requires a server backend to securely generate and email the PDF.
+      </p>
+      <p className="text-gray-600 mb-6">
+        For this demo, please use the <strong>Download PDF</strong> button and attach it to your email manually.
+      </p>
+      <button
+        onClick={onClose}
+        className="w-full px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+      >
+        Got it
+      </button>
+    </div>
+  </div>
+);
+
+// --- Sub-Components (Resume Preview) ---
+
+const ResumeHeader = ({ profile, contact }) => (
+  <header className="resume-header">
+    {profile.photo && (
+      <img src={profile.photo} alt="Profile" className="profile-photo" />
+    )}
+    <div className="header-main">
+      <h1 className="text-4xl font-bold">{profile.name}</h1>
+      <h2 className="text-xl font-medium">{profile.title}</h2>
+    </div>
+    <aside className="contact-info">
+      {contact.email && <div><Mail size={14} /><span>{contact.email}</span></div>}
+      {contact.phone && <div><Phone size={14} /><span>{contact.phone}</span></div>}
+      {contact.address && <div><MapPin size={14} /><span>{contact.address}</span></div>}
+      {contact.website && <div><Globe size={14} /><span>{contact.website}</span></div>}
+    </aside>
+  </header>
+);
+
+const ResumeSection = ({ title, children }) => (
+  <section className="resume-section">
+    <h3 className="section-title">{title}</h3>
+    <div className="section-content">
+      {children}
+    </div>
+  </section>
+);
+
+const BulletList = ({ text }) => (
+  <ul className="list-disc pl-5 space-y-1 text-sm">
+    {text.split('\n')
+      .filter(line => line.trim() !== '')
+      .map((line, i) => (
+        <li key={i}>{line.replace(/^-/, '').trim()}</li>
+      ))
+    }
+  </ul>
+);
+
+const ExperienceItem = ({ position, company, year, description }) => (
+  <div className="item-container mb-4">
+    <div className="flex justify-between items-start">
+      <h4 className="font-semibold text-md">{position}</h4>
+      <span className="item-date">{year}</span>
+    </div>
+    <h5 className="font-medium text-sm text-gray-700 mb-1">{company}</h5>
+    <BulletList text={description} />
+  </div>
+);
+
+const EducationItem = ({ school, course, year, details }) => (
+   <div className="item-container mb-3">
+    <div className="flex justify-between items-start">
+      <h4 className="font-semibold text-md">{school}</h4>
+      <span className="item-date">{year}</span>
+    </div>
+    <h5 className="font-medium text-sm text-gray-700 mb-1">{course}</h5>
+    {details && <p className="text-sm text-gray-600">{details}</p>}
+  </div>
+);
+
+const CertificationItem = ({ name, issuer, year }) => (
+  <div className="item-container mb-2">
+    <div className="flex justify-between items-start">
+      <h4 className="font-semibold text-sm">{name}</h4>
+      <span className="item-date">{year}</span>
+    </div>
+    <h5 className="font-light text-sm text-gray-600">{issuer}</h5>
+  </div>
+);
+
+
+// --- Template-Specific Styles ---
+// This function injects a <style> tag to control all template visuals
+function getTemplateStyles() {
+  return `
+    /* --- Global Print Styles --- */
+    /* Hide UI when printing */
+    @media print {
+      body * {
+        visibility: hidden;
+      }
+      #resume-a4-wrapper, #resume-a4-wrapper * {
+        visibility: visible;
+      }
+      #resume-a4-wrapper {
+        position: absolute;
+        left: 0;
+        top: 0;
+        margin: 0;
+        padding: 0;
+        border: none;
+        box-shadow: none;
+      }
+    }
+    
+    /* Force no box-shadow during PDF generation */
+    body.printing .resume-preview {
+       box-shadow: none !important;
+       border: none !important;
+    }
+
+    /* --- Base Styles --- */
+    .resume-preview { font-family: 'Inter', sans-serif; }
+    .resume-header { border-bottom: 2px solid #eee; padding-bottom: 1rem; margin-bottom: 1rem; display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
+    .header-main { flex: 1; }
+    .contact-info { font-size: 0.875rem; color: #4B5563; }
+    .contact-info div { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.25rem; }
+    .profile-photo { width: 80px; height: 80px; border-radius: 50%; object-fit: cover; }
+    
+    .resume-section { margin-bottom: 1.25rem; }
+    .section-title { font-size: 1.125rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; border-bottom: 2px solid #3B82F6; color: #1F2937; padding-bottom: 0.25rem; margin-bottom: 0.75rem; }
+    .item-date { font-size: 0.875rem; font-style: italic; color: #4B5563; white-space: nowrap; }
+    .bg-skill-rating { background-color: #3B82F6; }
+
+    /* --- Template: Modern (Default) --- */
+    /* (Already covered by base styles) */
+
+    /* --- Template: Minimalist --- */
+    .resume-preview.minimalist { font-family: 'Garamond', serif; }
+    .resume-preview.minimalist .resume-header { flex-direction: column; align-items: center; text-align: center; border-bottom: 1px solid #000; padding-bottom: 0.5rem; }
+    .resume-preview.minimalist .header-main { order: 2; }
+    .resume-preview.minimalist .profile-photo { order: 1; width: 60px; height: 60px; }
+    .resume-preview.minimalist .contact-info { order: 3; display: flex; flex-wrap: wrap; justify-content: center; gap: 1rem; font-size: 0.8rem; margin-top: 0.5rem; }
+    .resume-preview.minimalist .contact-info div { margin-bottom: 0; }
+    .resume-preview.minimalist h1 { font-size: 2rem; }
+    .resume-preview.minimalist h2 { font-size: 1rem; font-weight: 400; color: #555; }
+    .resume-preview.minimalist .section-title { font-size: 0.9rem; font-weight: 700; letter-spacing: 0.1em; border-bottom: 1px solid #000; color: #000; }
+    .resume-preview.minimalist .item-container { padding-bottom: 0.25rem; }
+    .resume-preview.minimalist h4 { font-size: 1rem; }
+    .resume-preview.minimalist h5 { font-size: 0.9rem; }
+    .resume-preview.minimalist .skill-item { font-size: 0.9rem; }
+    
+    /* --- Template: Business --- */
+    .resume-preview.business { font-family: 'Times New Roman', serif; }
+    .resume-preview.business { display: grid; grid-template-columns: 1fr 2.5fr; gap: 1.5rem; }
+    .resume-preview.business .resume-header { grid-column: 1 / -1; flex-direction: column; text-align: center; border-bottom: 2px solid #1F2937; }
+    .resume-preview.business .profile-photo { display: none; }
+    .resume-preview.business .contact-info { display: flex; flex-wrap: wrap; justify-content: center; gap: 1.5rem; }
+    .resume-preview.business .resume-body { grid-column: 2 / -1; }
+    .resume-preview.business .sidebar { grid-column: 1 / 2; }
+    .resume-preview.business .section-title { font-size: 1rem; font-weight: 700; color: #1F2937; border-bottom-color: #1F2937; }
+    .resume-preview.business .bg-skill-rating { background-color: #1F2937; }
+    
+    /* --- Template: Creative --- */
+    .resume-preview.creative { background-color: #FDF2F8; color: #831843; }
+    .resume-preview.creative .resume-header { border-bottom-color: #EC4899; }
+    .resume-preview.creative .profile-photo { border: 3px solid #EC4899; }
+    .resume-preview.creative .section-title { color: #BE185D; border-bottom-color: #EC4899; }
+    .resume-preview.creative .contact-info { color: #9D174D; }
+    .resume-preview.creative h1 { color: #831843; }
+    .resume-preview.creative h2 { color: #9D174D; }
+    .resume-preview.creative h5 { color: #BE185D; }
+    .resume-preview.creative .item-date { color: #BE185D; }
+    .resume-preview.creative .bg-skill-rating { background-color: #EC4899; }
+    
+    /* --- Template: Dark Mode --- */
+    .resume-preview.dark { background-color: #1F2937; color: #D1D5DB; }
+    .resume-preview.dark .resume-header { border-bottom-color: #4B5563; }
+    .resume-preview.dark .profile-photo { border: 2px solid #6B7280; }
+    .resume-preview.dark h1 { color: #FFF; }
+    .resume-preview.dark h2 { color: #E5E7EB; }
+    .resume-preview.dark .contact-info { color: #9CA3AF; }
+    .resume-preview.dark .section-title { color: #F3F4F6; border-bottom-color: #6B7280; }
+    .resume-preview.dark h5 { color: #E5E7EB; }
+    .resume-preview.dark .item-date { color: #9CA3AF; }
+    .resume-preivew.dark .bg-skill-rating { background-color: #60A5FA; }
+  `;
+}
+
+// Global styles for form elements
+const globalFormStyles = `
+  .form-label {
+    display: block;
+    margin-bottom: 0.25rem;
+    font-size: 0.875rem;
+    font-weight: 500;
+    color: #374151; /* gray-700 */
+  }
+  .form-input {
+    display: block;
+    width: 100%;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    color: #1F2937; /* gray-800 */
+    background-color: #F9FAFB; /* gray-50 */
+    border: 1px solid #D1D5DB; /* gray-300 */
+    border-radius: 0.5rem;
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+    transition: border-color 0.15s ease-in-out;
+  }
+  .form-input:focus {
+    outline: none;
+    border-color: #3B82F6; /* blue-500 */
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.3);
+  }
+  /* Add a simple <style> tag to inject these */
+  /* This is a common pattern in single-file component-like structures */
+`;
+
+// Add global styles to the document head
+if (!document.getElementById('global-form-styles')) {
+  const styleEl = document.createElement('style');
+  styleEl.id = 'global-form-styles';
+  styleEl.innerHTML = globalFormStyles;
+  document.head.appendChild(styleEl);
+}
